@@ -16,14 +16,19 @@ class StatsReader(private val ctx: Context) {
         val fps: Int?, val cpu: Int?, val freqMhz: Int?,
         val cpuTemp: Float?, val gpuTemp: Float?,
         val ramUsedMb: Long, val ramTotalMb: Long,
-        val batPct: Int, val batTemp: Float, val shizuku: Boolean
+        val batPct: Int, val batTemp: Float, val shizuku: Boolean,
+        val gpuUsage: String = "N/A"
     )
 
     private var prevTotal = 0L
     private var prevIdle = 0L
-    private var gfxPkg: String? = null
-    private var gfxFrames = 0L
-    private var gfxTime = 0L
+
+    private var tsEnabled = false
+    private var lastFpsAt = 0L
+    private var cachedFps: Int? = null
+
+    private var gpuPath: String? = null
+    private var gpuRetryAt = 0L
 
     fun shizukuReady(): Boolean = try {
         Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
@@ -47,6 +52,13 @@ class StatsReader(private val ctx: Context) {
         ""
     }
 
+    /** Call from the service's onDestroy: turns SurfaceFlinger time stats back off. */
+    fun close() {
+        if (!tsEnabled) return
+        tsEnabled = false
+        Thread { sh("dumpsys SurfaceFlinger --timestats -disable") }.start()
+    }
+
     fun read(wantFps: Boolean): Stats {
         val am = ctx.getSystemService(ActivityManager::class.java)
         val mi = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
@@ -61,6 +73,7 @@ class StatsReader(private val ctx: Context) {
         var freq: Int? = null
         var ct: Float? = null
         var gt: Float? = null
+        var gpu = "N/A"
         val sz = shizukuReady()
         if (sz) {
             var mode = ""
@@ -92,11 +105,12 @@ class StatsReader(private val ctx: Context) {
             }
             freq = if (maxF > 0) (maxF / 1000).toInt() else null
             if (wantFps) fps = readFps()
+            gpu = readGpu()
         }
         return Stats(
             fps, cpu, freq, ct, gt,
             (mi.totalMem - mi.availMem) / 1048576, mi.totalMem / 1048576,
-            batPct, batTemp, sz
+            batPct, batTemp, sz, gpu
         )
     }
 
@@ -113,40 +127,88 @@ class StatsReader(private val ctx: Context) {
         return r
     }
 
+    /** FPS via SurfaceFlinger timestats, polled at most once per second (-dump -clear => per-interval stats). */
     private fun readFps(): Int? {
-        val top = sh("dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -n1")
-        val pkg = Regex("u\\d+ ([\\w.]+)/").find(top)?.groupValues?.get(1) ?: return null
+        val now = SystemClock.elapsedRealtime()
+        if (!tsEnabled) {
+            sh("dumpsys SurfaceFlinger --timestats -clear -enable")
+            tsEnabled = true
+            lastFpsAt = SystemClock.elapsedRealtime()
+            return null
+        }
+        if (now - lastFpsAt < 1000) return cachedFps
 
-        // 1) SurfaceFlinger frame timestamps of the foreground app's layer
-        val layers = sh("dumpsys SurfaceFlinger --list").lines().map { it.trim() }.filter { pkg in it }
-        val layer = layers.firstOrNull { it.startsWith("SurfaceView") }
-            ?: layers.firstOrNull { !it.contains("Background") && !it.contains("Bounds") }
-        if (layer != null) {
-            val ts = sh("dumpsys SurfaceFlinger --latency '$layer'").lines().drop(1)
-                .mapNotNull { it.trim().split(Regex("\\s+")).getOrNull(1)?.toLongOrNull() }
-                .filter { it > 0 && it < Long.MAX_VALUE }
-            if (ts.size > 2) {
-                val w = ts.filter { it > ts.max() - 1_000_000_000L }
-                val span = w.max() - w.min()
-                return if (w.size > 1 && span > 0) ((w.size - 1) * 1e9 / span).roundToInt() else 0
+        val dump = sh("dumpsys SurfaceFlinger --timestats -dump -clear")
+        lastFpsAt = SystemClock.elapsedRealtime()
+        val top = sh("dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -n1")
+        val pkg = Regex("u\\d+ ([\\w.]+)/").find(top)?.groupValues?.get(1)
+
+        val layers = ArrayList<Triple<String, Long, Double>>() // layerName, totalFrames, averageFPS
+        var name: String? = null
+        var total = 0L
+        var avg = 0.0
+        fun flush() {
+            name?.let { layers += Triple(it, total, avg) }
+            name = null; total = 0L; avg = 0.0
+        }
+        for (l in dump.lineSequence()) {
+            val m = KV.matchEntire(l.trim()) ?: continue
+            val v = m.groupValues[2].trim()
+            when (m.groupValues[1]) {
+                "layerName" -> { flush(); name = v }
+                "totalFrames" -> total = v.toLongOrNull() ?: 0L
+                "averageFPS" -> avg = v.toDoubleOrNull() ?: 0.0
             }
         }
+        flush()
 
-        // 2) Fallback: delta of "Total frames rendered" from gfxinfo
-        val n = Regex("rendered: (\\d+)").find(sh("dumpsys gfxinfo $pkg"))
-            ?.groupValues?.get(1)?.toLongOrNull() ?: return null
+        val live = layers.filter { it.second > 0 }
+        val best = live.filter { pkg != null && pkg in it.first }
+            .ifEmpty { live.filter { it.first.startsWith("SurfaceView") } }
+            .maxByOrNull { it.second }
+        cachedFps = best?.third?.roundToInt()
+        return cachedFps
+    }
+
+    /** GPU load %, trying known sysfs nodes in order; "N/A" if all are missing or blocked by SELinux. */
+    private fun readGpu(): String {
+        gpuPath?.let { p ->
+            val v = parseGpu(p, sh("cat $p"))
+            if (v != null) return "$v%"
+            gpuPath = null
+        }
         val now = SystemClock.elapsedRealtime()
-        val r = if (pkg == gfxPkg && now > gfxTime && n >= gfxFrames) {
-            ((n - gfxFrames) * 1000 / (now - gfxTime)).toInt()
-        } else null
-        gfxPkg = pkg
-        gfxFrames = n
-        gfxTime = now
-        return r
+        if (now < gpuRetryAt) return "N/A"
+        for (p in GPU_PATHS) {
+            val v = parseGpu(p, sh("cat $p"))
+            if (v != null) {
+                gpuPath = p
+                return "$v%"
+            }
+        }
+        gpuRetryAt = now + 30_000
+        return "N/A"
+    }
+
+    private fun parseGpu(path: String, out: String): Int? {
+        val n = Regex("\\d+").findAll(out).mapNotNull { it.value.toLongOrNull() }.toList()
+        if (n.isEmpty()) return null
+        val v = if (path.endsWith("gpubusy")) {
+            if (n.size < 2 || n[1] == 0L) return null
+            n[0] * 100 / n[1]
+        } else n[0]
+        return v.toInt().coerceIn(0, 100)
     }
 
     companion object {
         private val CPU_KEYS = listOf("cpu", "soc", "big", "little", "cluster", "tsens")
+        private val KV = Regex("(\\w+)\\s*=\\s*(.*)")
+        private val GPU_PATHS = listOf(
+            "/sys/module/ged/parameters/gpu_loading",
+            "/sys/class/misc/mali0/device/utilisation",
+            "/sys/class/kgsl/kgsl-3d0/gpubusy",
+            "/sys/class/kgsl/kgsl-3d0/devfreq/load"
+        )
         private const val SCRIPT =
             "echo @s; head -n1 /proc/stat; echo @f; cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq; " +
                 "echo @t; for z in /sys/class/thermal/thermal_zone*; do echo \"\$(cat \$z/type)|\$(cat \$z/temp)\"; done"
